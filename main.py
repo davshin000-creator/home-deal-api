@@ -196,6 +196,22 @@ def make_find_deals_cache_key(
     )
 
 
+
+import threading as _nestrova_threading
+
+_nestrova_supabase_http_local = _nestrova_threading.local()
+
+def _nestrova_supabase_http():
+    session = getattr(
+        _nestrova_supabase_http_local,
+        "session",
+        None,
+    )
+    if session is None:
+        session = requests.Session()
+        _nestrova_supabase_http_local.session = session
+    return session
+
 def get_cached_find_deals(
     user_id,
     search_key,
@@ -208,7 +224,7 @@ def get_cached_find_deals(
         return None
 
     try:
-        response = requests.get(
+        response = _nestrova_supabase_http().get(
             f"{SUPABASE_URL}/rest/v1/property_search_cache",
             headers=get_supabase_headers(),
             params={
@@ -315,7 +331,7 @@ def save_cached_find_deals(
                 datetime.now(timezone.utc).isoformat(),
         }
 
-        requests.post(
+        _nestrova_supabase_http().post(
             f"{SUPABASE_URL}/rest/v1/property_search_cache",
             headers={
                 **get_supabase_headers(),
@@ -440,7 +456,7 @@ def get_cached_property(cache_key):
         return None
 
     try:
-        response = requests.get(
+        response = _nestrova_supabase_http().get(
             f"{SUPABASE_URL}/rest/v1/property_cache",
             headers=get_supabase_headers(),
             params={
@@ -491,7 +507,7 @@ def get_cached_properties(cache_keys):
                 f'"{safe_key}"'
             )
 
-        response = requests.get(
+        response = _nestrova_supabase_http().get(
             f"{SUPABASE_URL}/rest/v1/property_cache",
             headers=get_supabase_headers(),
             params={
@@ -569,7 +585,7 @@ def save_cached_property(cache_key, address, listing_price, result):
             "result": result_to_store,
         }
 
-        requests.post(
+        _nestrova_supabase_http().post(
             f"{SUPABASE_URL}/rest/v1/property_cache",
             headers={
                 **get_supabase_headers(),
