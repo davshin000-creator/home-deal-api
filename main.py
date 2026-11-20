@@ -2457,3 +2457,76 @@ def run_alerts(request: RunAlertsRequest):
         "emails_sent": len([item for item in results if item.get("sent")]),
         "results": results,
     }
+
+# NESTROVA_V10B13_WARM_TIMING
+from functools import wraps as _nv13_wraps
+from time import perf_counter as _nv13_clock
+
+def _nv13_profile(name, original):
+    @_nv13_wraps(original)
+    def traced(*args, **kwargs):
+        started = _nv13_clock()
+        status = "error"
+        cache_state = "n/a"
+
+        try:
+            result = original(*args, **kwargs)
+            status = "returned"
+
+            if name in (
+                "get_cached_property",
+                "get_cached_find_deals",
+                "get_cached_properties",
+            ):
+                cache_state = (
+                    "hit" if result else "miss"
+                )
+            elif (
+                name in (
+                    "get_property_market_data",
+                    "analyze_single_property",
+                )
+                and isinstance(result, dict)
+            ):
+                cache_state = str(
+                    result.get("cache_status", "unknown")
+                )[:20]
+
+            return result
+
+        finally:
+            elapsed_ms = round(
+                (_nv13_clock() - started) * 1000,
+                2,
+            )
+
+            try:
+                print(
+                    "[NESTROVA_V10B13_TIMING]",
+                    {
+                        "stage": name,
+                        "elapsed_ms": elapsed_ms,
+                        "status": status,
+                        "cache": cache_state,
+                    },
+                    flush=True,
+                )
+            except Exception:
+                pass
+
+    return traced
+
+for _nv13_name in (
+    "get_cached_find_deals",
+    "save_cached_find_deals",
+    "get_cached_property",
+    "get_cached_properties",
+    "save_cached_property",
+    "get_property_market_data",
+    "analyze_single_property_uncached",
+    "analyze_single_property",
+):
+    globals()[_nv13_name] = _nv13_profile(
+        _nv13_name,
+        globals()[_nv13_name],
+    )
