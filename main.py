@@ -2173,7 +2173,7 @@ def _nestrova_browse_rows_v11(rows, index, city, state, max_price):
 
         item = index.get(" ".join(address.casefold().split()))
 
-        if not isinstance(item, dict) or item["amount"] > max_price:
+        if not isinstance(item, dict) or (max_price > 0 and item["amount"] > max_price):
             continue
 
         pid = item["provider_property_id"]
@@ -2272,7 +2272,7 @@ def _nestrova_find_deals_v11(request, x_nestrova_internal_key, browse):
     )
 
     if browse:
-        if not city or len(city)>100 or len(state)!=2 or not state.isascii() or not state.isalpha() or max_price<=0:
+        if not city or len(city)>100 or len(state)!=2 or not state.isascii() or not state.isalpha() or max_price<0:
             raise HTTPException(status_code=400, detail="Invalid listing search criteria.")
 
         search_key += "|browse_v11"
@@ -2314,7 +2314,7 @@ def _nestrova_find_deals_v11(request, x_nestrova_internal_key, browse):
             "state": state,
             "status": "Active",
             "limit": search_limit,
-            **({"price": f"*:{max_price}"} if browse else {}),
+            **({"price": f"*:{max_price}"} if browse and max_price > 0 else {}),
         },
         timeout=20,
         **({"allow_redirects": False} if browse else {}),
