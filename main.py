@@ -1379,6 +1379,99 @@ def generate_negotiation_strategy(
     }
 
 
+def _nestrova_price_evidence_v1(address, input_price, value_data, market_data):
+    from datetime import datetime, timezone
+    import math
+    import re
+
+    def positive(v):
+        if type(v) not in (int, float):
+            return None
+        try:
+            n = float(v)
+            return round(n, 2) if math.isfinite(n) and n > 0 else None
+        except (ValueError, OverflowError):
+            return None
+
+    def normalized(v):
+        return re.sub(r"[^a-z0-9]+", " ", v.casefold()).strip() if isinstance(v, str) else ""
+
+    def date_only(v):
+        if not isinstance(v, str):
+            return None
+        try:
+            d = datetime.fromisoformat(v.replace("Z", "+00:00")).date()
+            return d.isoformat() if d <= datetime.now(timezone.utc).date() else None
+        except ValueError:
+            return None
+
+    data = value_data if isinstance(value_data, dict) else {}
+    subject = data.get("subjectProperty")
+    subject = subject if isinstance(subject, dict) else {}
+
+    resolved = subject.get("formattedAddress")
+
+    matched = (
+        bool(normalized(address))
+        and normalized(address) == normalized(resolved)
+    )
+
+    price = positive(data.get("price")) if matched else None
+    low = positive(data.get("priceRangeLow")) if matched else None
+    high = positive(data.get("priceRangeHigh")) if matched else None
+
+    if (
+        price is None
+        or low is None
+        or high is None
+        or not low <= price <= high
+    ):
+        low = high = None
+
+    sale_price = positive(subject.get("lastSalePrice")) if matched else None
+    sale_date = date_only(subject.get("lastSaleDate")) if matched else None
+
+    status = market_data.get("cache_status") if isinstance(market_data, dict) else None
+
+    return {
+        "schema_version": 1,
+        "currency": "USD",
+
+        "identity": (
+            "exact_normalized_address"
+            if matched else "unverified"
+        ),
+
+        "analysis_input_price": positive(input_price),
+
+        # Input price is not evidence of an active listing.
+        "current_listing": None,
+
+        "market_value": {
+            "amount": price,
+            "low": low,
+            "high": high,
+            "source": "RentCast AVM",
+        },
+
+        "last_recorded_sale": {
+            "amount": sale_price,
+            "date": sale_date,
+            "source": "RentCast subjectProperty",
+        } if sale_price and sale_date else None,
+
+        "comparable_price_kind": "listing_asking_price",
+
+        # Do not fabricate a provider observation timestamp.
+        "source_as_of": None,
+
+        "cache_status": (
+            status if status in ("hit", "miss") else "unknown"
+        ),
+
+        "legacy_forecast_status": "heuristic_not_validated",
+    }
+
 def analyze_single_property_uncached(address, listing_price, down_payment_percent=25, interest_rate=6.5, loan_term_years=30):
     market_data = get_property_market_data(
         address,
@@ -1493,6 +1586,9 @@ def analyze_single_property_uncached(address, listing_price, down_payment_percen
     )
 
     return {
+        "price_evidence": _nestrova_price_evidence_v1(
+            address, listing_price, value_data, market_data,
+        ),
         "address": address,
         "listing_price": round(listing_price, 2),
         "fair_value": round(fair_value, 2),
@@ -1891,11 +1987,269 @@ def analyze_property(
     return result
 
 
+def _nestrova_listing_snapshot_v1(rows, now=None):
+    from datetime import datetime, timezone, timedelta, date
+    import math
+
+    def key(v):
+        return " ".join(v.casefold().split()) if isinstance(v, str) else ""
+
+    def money(v):
+        if type(v) not in (int, float):
+            return None
+        try:
+            x = round(float(v), 2)
+            return x if math.isfinite(x) and x > 0 else None
+        except (ValueError, OverflowError):
+            return None
+
+    def stamp(v):
+        if not isinstance(v, str):
+            return None
+        try:
+            dt = datetime.fromisoformat(v.replace("Z", "+00:00"))
+            return dt.astimezone(timezone.utc) if dt.tzinfo else None
+        except (ValueError, OverflowError):
+            return None
+
+    now = now or datetime.now(timezone.utc)
+    index = {}
+
+    for row in rows if isinstance(rows, list) else []:
+        if not isinstance(row, dict):
+            continue
+
+        k = key(row.get("formattedAddress"))
+
+        if not k:
+            continue
+
+        # Do not choose arbitrarily between duplicate addresses.
+        if k in index:
+            index[k] = None
+            continue
+
+        index[k] = None
+
+        price = money(row.get("price"))
+        seen = stamp(row.get("lastSeenDate"))
+        removed = stamp(row.get("removedDate"))
+        pid = row.get("id")
+
+        if (
+            row.get("status") != "Active"
+            or price is None
+            or not isinstance(pid, str)
+            or not pid.strip()
+            or seen is None
+            or not timedelta(0) <= now-seen <= timedelta(hours=48)
+            or (
+                row.get("removedDate")
+                and (removed is None or removed >= seen)
+            )
+        ):
+            continue
+
+        history = []
+        raw = row.get("history")
+
+        if isinstance(raw, dict):
+            for day, entry in raw.items():
+                try:
+                    d = date.fromisoformat(day)
+                    if d.isoformat() != day or d > now.date():
+                        continue
+                except (TypeError, ValueError):
+                    continue
+
+                if (
+                    not isinstance(entry, dict)
+                    or entry.get("event") != "Sale Listing"
+                ):
+                    continue
+
+                p = money(entry.get("price"))
+
+                if p is not None:
+                    history.append({
+                        "listing_date": day,
+                        "last_known_asking_price": p
+                    })
+
+        history.sort(
+            key=lambda x: x["listing_date"],
+            reverse=True
+        )
+
+        index[k] = {
+            "amount": price,
+            "currency": "USD",
+            "source": "RentCast sale listings",
+            "provider_property_id": pid,
+            "status_at_observation": "Active",
+            "last_seen_at": seen.isoformat(),
+            "observed_at": now.isoformat(),
+            "fresh_until": min(
+                seen + timedelta(hours=48),
+                now + timedelta(hours=24)
+            ).isoformat(),
+            "listing_history": history[:20]
+        }
+
+    return index
+
+def _nestrova_search_price_evidence_v1(analysis, index):
+    address = analysis.get("address")
+
+    k = (
+        " ".join(address.casefold().split())
+        if isinstance(address, str) else ""
+    )
+
+    # Reuse V11B2 price contract.
+    # Old cached analysis must not invent sale records.
+    base = _nestrova_price_evidence_v1(
+        address,
+        analysis.get("listing_price"),
+        {},
+        {}
+    )
+
+    prior = analysis.get("price_evidence")
+
+    if (
+        isinstance(prior, dict)
+        and prior.get("schema_version") == 1
+        and prior.get("currency") == "USD"
+        and prior.get("analysis_input_price")
+            == base["analysis_input_price"]
+    ):
+        base.update({
+            key: prior[key]
+            for key in (
+                "identity",
+                "market_value",
+                "last_recorded_sale",
+                "source_as_of",
+                "cache_status"
+            )
+            if key in prior
+        })
+
+    listing = index.get(k)
+
+    base["current_listing"] = (
+        listing
+        if isinstance(listing, dict)
+        and base["analysis_input_price"] is not None
+        and listing.get("amount") == base["analysis_input_price"]
+        else None
+    )
+
+    return base
+
+def _nestrova_browse_rows_v11(rows, index, city, state, max_price):
+    import math
+    if not isinstance(rows, list):
+        raise HTTPException(status_code=502, detail="Invalid listing response.")
+
+    def number(v, lo, hi):
+        return v if type(v) in (int, float) and lo <= v <= hi and math.isfinite(v) else None
+
+    result = []
+    used = set()
+
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+
+        address = row.get("formattedAddress")
+
+        if not isinstance(address, str) or not address.strip() or len(address)>300:
+            continue
+
+        if str(row.get("city", "")).strip().casefold() != city.casefold() or row.get("state") != state:
+            continue
+
+        item = index.get(" ".join(address.casefold().split()))
+
+        if not isinstance(item, dict) or item["amount"] > max_price:
+            continue
+
+        pid = item["provider_property_id"]
+
+        if pid in used:
+            continue
+
+        used.add(pid)
+
+        lat = number(row.get("latitude"), -90, 90)
+        lng = number(row.get("longitude"), -180, 180)
+
+        if lat is None or lng is None or (lat == 0 and lng == 0):
+            lat = lng = None
+
+        deal = {
+            "address": address.strip(),
+            "city": city,
+            "state": state,
+            "listing_price": item["amount"],
+            "latitude": lat,
+            "longitude": lng,
+            "property_type": row.get("propertyType")[:80] if isinstance(row.get("propertyType"), str) else None,
+            "bedrooms": number(row.get("bedrooms"), 0, 100),
+            "bathrooms": number(row.get("bathrooms"), 0, 100),
+            "square_footage": number(row.get("squareFootage"), 1, 1000000),
+            "year_built": number(row.get("yearBuilt"), 1600, 2100),
+            "analysis_status": "not_requested",
+        }
+
+        deal["price_evidence"] = _nestrova_search_price_evidence_v1(deal, index)
+        result.append(deal)
+
+    return result
+
+def _nestrova_browse_cache_ok_v11(payload):
+    from datetime import datetime, timezone
+    try:
+        rows = payload["deals"]
+        now = datetime.now(timezone.utc)
+        return payload.get("mode") == "browse" and bool(rows) and all(
+            r.get("analysis_status") == "not_requested" and
+            datetime.fromisoformat(r["price_evidence"]["current_listing"]["fresh_until"]) > now
+            for r in rows
+        )
+    except (KeyError, TypeError, ValueError, AttributeError):
+        return False
+
 @app.post("/find-deals")
 def find_deals(
     request: FindDealsRequest,
     x_nestrova_internal_key: str | None = Header(default=None),
 ):
+    return _nestrova_find_deals_v11(request, x_nestrova_internal_key, False)
+
+@app.post("/find-deals/browse")
+def browse_listings_v11(
+    request: FindDealsRequest,
+    x_nestrova_internal_key: str | None = Header(default=None),
+):
+    import os, hmac
+
+    configured = os.environ.get("NESTROVA_INTERNAL_API_KEY", "")
+
+    if not configured.strip():
+        raise HTTPException(status_code=503, detail="Listing search is not configured.")
+
+    if not x_nestrova_internal_key or not hmac.compare_digest(configured.encode(), x_nestrova_internal_key.encode()):
+        raise HTTPException(status_code=401, detail="Unauthorized listing search.")
+
+    if not request.user_id:
+        raise HTTPException(status_code=401, detail="Sign in required.")
+
+    return _nestrova_find_deals_v11(request, x_nestrova_internal_key, True)
+
+def _nestrova_find_deals_v11(request, x_nestrova_internal_key, browse):
     request_started_at = time.perf_counter()
 
     verify_internal_request(x_nestrova_internal_key)
@@ -1917,12 +2271,18 @@ def find_deals(
         plan,
     )
 
+    if browse:
+        if not city or len(city)>100 or len(state)!=2 or not state.isascii() or not state.isalpha() or max_price<=0:
+            raise HTTPException(status_code=400, detail="Invalid listing search criteria.")
+
+        search_key += "|browse_v11"
+
     cached_search = get_cached_find_deals(
         request.user_id,
         search_key,
     )
 
-    if cached_search:
+    if cached_search and (not browse or _nestrova_browse_cache_ok_v11(cached_search)):
         return cached_search
 
     enforce_usage_limit(
@@ -1954,14 +2314,19 @@ def find_deals(
             "state": state,
             "status": "Active",
             "limit": search_limit,
+            **({"price": f"*:{max_price}"} if browse else {}),
         },
         timeout=20,
+        **({"allow_redirects": False} if browse else {}),
     )
 
     if listings_response.status_code != 200:
+        if browse:
+            raise HTTPException(status_code=502, detail="Listing provider unavailable.")
         raise HTTPException(status_code=400, detail="Could not retrieve sale listings.")
 
     listings = listings_response.json()
+    _nestrova_sale_listing_index_v1 = _nestrova_listing_snapshot_v1(listings)
 
 
     rentcast_ms = round(
@@ -1980,6 +2345,44 @@ def find_deals(
         },
         flush=True,
     )
+
+    if browse:
+        rows = _nestrova_browse_rows_v11(
+            listings, _nestrova_sale_listing_index_v1,
+            city, state, max_price
+        )[:search_limit]
+
+        usage = increment_usage(
+            user_id=request.user_id,
+            action="find_deals",
+            is_pro=request.is_pro
+        )
+
+        payload = {
+            "mode": "browse",
+            "city": city,
+            "state": state,
+            "max_price": max_price,
+            "plan": plan,
+            "result_limit": search_limit,
+            "search_limit": search_limit,
+            "max_new_analyses": 0,
+            "new_analysis_count": 0,
+            "total_analyzed": 0,
+            "deals": rows,
+            "provider_count": len(listings),
+            "returned_count": len(rows),
+            "usage": usage,
+            "search_cache_status": "miss",
+            "usage_charged": True,
+        }
+
+        save_cached_find_deals(
+            request.user_id, search_key,
+            city, state, max_price, plan, payload
+        )
+
+        return payload
 
     eligible_listings = []
 
@@ -2026,6 +2429,9 @@ def find_deals(
 
     def build_deal_payload(analysis):
         return {
+            "price_evidence": _nestrova_search_price_evidence_v1(
+                analysis, _nestrova_sale_listing_index_v1,
+            ),
             "address": analysis["address"],
             "listing_price": analysis["listing_price"],
             "property_type": analysis.get("property_type"),
