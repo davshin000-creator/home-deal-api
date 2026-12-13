@@ -64,6 +64,48 @@ class RunAlertsRequest(BaseModel):
 # Cost protection + cache helpers
 # -----------------------------
 
+class BrowseAreaRequest(FindDealsRequest):
+    map_bounds: dict
+
+
+def _nestrova_area_v11(bounds):
+    import math
+
+    if not isinstance(bounds, dict) or set(bounds) != {"south", "west", "north", "east"}:
+        raise HTTPException(status_code=400, detail="Invalid map bounds.")
+
+    if any(type(v) not in (int, float) or not -180 <= v <= 180 for v in bounds.values()):
+        raise HTTPException(status_code=400, detail="Invalid map coordinates.")
+
+    b = {k: round(float(v), 6) for k,v in bounds.items()}
+
+    s,w,n,e = (b[k] for k in ("south", "west", "north", "east"))
+
+    if not (-85 <= s < n <= 85 and -180 <= w < e <= 180):
+        raise HTTPException(status_code=400, detail="Choose a smaller map area without crossing the date line.")
+
+    near_equator = min(abs(s),abs(n)) if s*n > 0 else 0
+
+    radius = max(.1, math.ceil(
+        100 * 69.2 * math.hypot(
+            (n-s)/2,
+            (e-w)/2 * math.cos(math.radians(near_equator))
+        )
+    ) / 100)
+
+    if radius > 25:
+        raise HTTPException(status_code=400, detail="Zoom in to search this area (maximum radius 25 miles).")
+
+    return {
+        "bounds": b,
+        "params": {
+            "latitude": (s+n)/2,
+            "longitude": (w+e)/2,
+            "radius": radius
+        }
+    }
+
+
 def rank_listing_candidate(listing, max_price):
     price = float(listing.get("price") or 0)
 
@@ -2148,7 +2190,7 @@ def _nestrova_search_price_evidence_v1(analysis, index):
 
     return base
 
-def _nestrova_browse_rows_v11(rows, index, city, state, max_price):
+def _nestrova_browse_rows_v11(rows, index, city, state, max_price, area=None):
     import math
     if not isinstance(rows, list):
         raise HTTPException(status_code=502, detail="Invalid listing response.")
@@ -2168,7 +2210,22 @@ def _nestrova_browse_rows_v11(rows, index, city, state, max_price):
         if not isinstance(address, str) or not address.strip() or len(address)>300:
             continue
 
-        if str(row.get("city", "")).strip().casefold() != city.casefold() or row.get("state") != state:
+        row_city = row.get("city")
+        row_state = row.get("state")
+
+        if area is None:
+            if str(row_city or "").strip().casefold() != city.casefold() or row_state != state:
+                continue
+
+        elif not (
+            isinstance(row_city, str)
+            and 0 < len(row_city.strip()) <= 100
+            and isinstance(row_state, str)
+            and len(row_state)==2
+            and row_state.isascii()
+            and row_state.isalpha()
+            and row_state.isupper()
+        ):
             continue
 
         item = index.get(" ".join(address.casefold().split()))
@@ -2181,18 +2238,27 @@ def _nestrova_browse_rows_v11(rows, index, city, state, max_price):
         if pid in used:
             continue
 
-        used.add(pid)
-
         lat = number(row.get("latitude"), -90, 90)
         lng = number(row.get("longitude"), -180, 180)
 
         if lat is None or lng is None or (lat == 0 and lng == 0):
             lat = lng = None
 
+        if area is not None:
+            b = area["bounds"]
+
+            if lat is None or lng is None or not (
+                b["south"] <= lat <= b["north"]
+                and b["west"] <= lng <= b["east"]
+            ):
+                continue
+
+        used.add(pid)
+
         deal = {
             "address": address.strip(),
-            "city": city,
-            "state": state,
+            "city": row_city.strip() if area is not None else city,
+            "state": row_state if area is not None else state,
             "listing_price": item["amount"],
             "latitude": lat,
             "longitude": lng,
@@ -2249,6 +2315,14 @@ def browse_listings_v11(
 
     return _nestrova_find_deals_v11(request, x_nestrova_internal_key, True)
 
+@app.post("/find-deals/browse-area")
+def browse_area_v11(
+    request: BrowseAreaRequest,
+    x_nestrova_internal_key: str | None = Header(default=None),
+):
+    return browse_listings_v11(request, x_nestrova_internal_key)
+
+
 def _nestrova_find_deals_v11(request, x_nestrova_internal_key, browse):
     request_started_at = time.perf_counter()
 
@@ -2257,6 +2331,11 @@ def _nestrova_find_deals_v11(request, x_nestrova_internal_key, browse):
     city = request.city.strip().title()
     state = request.state.strip().upper()
     max_price = request.max_price
+    area = None
+
+    if browse and getattr(request, "map_bounds", None) is not None:
+        area = _nestrova_area_v11(request.map_bounds)
+        city, state = "Map area", "US"
 
     plan = (
         "pro"
@@ -2277,13 +2356,23 @@ def _nestrova_find_deals_v11(request, x_nestrova_internal_key, browse):
 
         search_key += "|browse_v11"
 
+        if area is not None:
+            search_key += "|viewport_v1|" + "|".join(
+                f"{area['bounds'][k]:.6f}"
+                for k in ("south", "west", "north", "east")
+            )
+
     cached_search = get_cached_find_deals(
         request.user_id,
         search_key,
     )
 
     if cached_search and (not browse or _nestrova_browse_cache_ok_v11(cached_search)):
-        return cached_search
+        if area is None or (
+            cached_search.get("search_scope") == "viewport"
+            and cached_search.get("map_bounds") == area["bounds"]
+        ):
+            return cached_search
 
     enforce_usage_limit(
         user_id=request.user_id,
@@ -2310,8 +2399,7 @@ def _nestrova_find_deals_v11(request, x_nestrova_internal_key, browse):
         "https://api.rentcast.io/v1/listings/sale",
         headers=headers,
         params={
-            "city": city,
-            "state": state,
+            **(area["params"] if area is not None else {"city": city, "state": state}),
             "status": "Active",
             "limit": search_limit,
             **({"price": f"*:{max_price}"} if browse and max_price > 0 else {}),
@@ -2326,6 +2414,13 @@ def _nestrova_find_deals_v11(request, x_nestrova_internal_key, browse):
         raise HTTPException(status_code=400, detail="Could not retrieve sale listings.")
 
     listings = listings_response.json()
+
+    if browse and (
+        not isinstance(listings, list)
+        or len(listings) > search_limit
+    ):
+        raise HTTPException(status_code=502, detail="Invalid listing provider response.")
+
     _nestrova_sale_listing_index_v1 = _nestrova_listing_snapshot_v1(listings)
 
 
@@ -2349,7 +2444,7 @@ def _nestrova_find_deals_v11(request, x_nestrova_internal_key, browse):
     if browse:
         rows = _nestrova_browse_rows_v11(
             listings, _nestrova_sale_listing_index_v1,
-            city, state, max_price
+            city, state, max_price, area
         )[:search_limit]
 
         usage = increment_usage(
@@ -2360,6 +2455,8 @@ def _nestrova_find_deals_v11(request, x_nestrova_internal_key, browse):
 
         payload = {
             "mode": "browse",
+            "search_scope": "viewport" if area is not None else "city",
+            "map_bounds": area["bounds"] if area is not None else None,
             "city": city,
             "state": state,
             "max_price": max_price,
