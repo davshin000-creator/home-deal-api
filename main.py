@@ -68,6 +68,8 @@ class BrowsePageRequest(FindDealsRequest):
     map_bounds: dict | None = None
     page_offset: int = 0
     expected_page_size: int | None = None
+    zip_code: str | None = None
+    property_address: str | None = None
 
 
 class BrowseAreaRequest(FindDealsRequest):
@@ -2196,7 +2198,125 @@ def _nestrova_search_price_evidence_v1(analysis, index):
 
     return base
 
-def _nestrova_browse_rows_v11(rows, index, city, state, max_price, area=None):
+def _nestrova_parse_address_v11(value):
+
+    if (
+        not isinstance(value, str)
+        or len(value) > 300
+        or re.search(r"[\x00-\x1f\x7f|]", value)
+    ):
+        return None
+
+    value = " ".join(value.split())
+
+    match = re.fullmatch(
+        r"([0-9][^,]+(?:,\s*[^,]+)*),\s*([^,]+),\s*"
+        r"([A-Za-z]{2})(?:\s*,\s*|\s+)([0-9]{5})",
+        value
+    )
+
+    if not match:
+        return None
+
+    street_parts = [p.strip() for p in match[1].split(",")]
+    street = ", ".join(street_parts)
+    city = match[2].strip()
+    state = match[3].upper()
+    zipcode = match[4]
+
+    states = set(
+        "AL AK AZ AR CA CO CT DE FL GA HI ID IL IN IA KS KY LA "
+        "ME MD MA MI MN MS MO MT NE NV NH NJ NM NY NC ND OH OK "
+        "OR PA RI SC SD TN TX UT VT VA WA WV WI WY DC".split()
+    )
+
+    if (
+        not all(street_parts)
+        or not re.match(r"^[0-9]\S*\s+\S", street_parts[0])
+        or not city or len(city) > 100
+        or state not in states
+    ):
+        return None
+
+    return {
+        "value": f"{street}, {city}, {state} {zipcode}",
+        "provider_value": f"{street}, {city}, {state}, {zipcode}",
+        "city": city,
+        "state": state,
+        "zip": zipcode
+    }
+
+
+def _nestrova_browse_location_v11(request, area):
+
+    zipcode = getattr(request, "zip_code", None)
+    address = getattr(request, "property_address", None)
+
+    if zipcode is None and address is None:
+        return None
+
+    if area is not None or (zipcode is not None and address is not None):
+        raise HTTPException(
+            status_code=400,
+            detail="Choose only one listing search location."
+        )
+
+    if zipcode is not None:
+
+        if not isinstance(zipcode, str) or not re.fullmatch(
+            r"[0-9]{5}", zipcode
+        ):
+            raise HTTPException(
+                status_code=400,
+                detail="Enter a valid five-digit US ZIP code."
+            )
+
+        return {
+            "scope": "zip",
+            "value": zipcode,
+            "params": {"zipCode": zipcode},
+            "city": "ZIP code"
+        }
+
+    parsed = _nestrova_parse_address_v11(address)
+
+    if parsed is None:
+        raise HTTPException(
+            status_code=400,
+            detail="Enter a complete street, city, state and ZIP code."
+        )
+
+    return {
+        "scope": "address",
+        "value": parsed["value"],
+        "params": {"address": parsed["provider_value"]},
+        "city": "Property address",
+        "parsed": parsed
+    }
+
+
+def _nestrova_location_matches_v11(row, location):
+
+    if location["scope"] == "zip":
+        return row.get("zipCode") == location["value"]
+
+    expected = location["parsed"]
+
+    actual = _nestrova_parse_address_v11(
+        row.get("formattedAddress")
+    )
+
+    return bool(
+        actual
+        and actual["value"].casefold() == expected["value"].casefold()
+        and row.get("zipCode") == expected["zip"]
+        and row.get("state") == expected["state"]
+        and str(row.get("city") or "").strip().casefold()
+            == expected["city"].casefold()
+    )
+
+
+def _nestrova_browse_rows_v11(rows, index, city, state, max_price, area=None, location=None):
     import math
     if not isinstance(rows, list):
         raise HTTPException(status_code=502, detail="Invalid listing response.")
@@ -2219,7 +2339,7 @@ def _nestrova_browse_rows_v11(rows, index, city, state, max_price, area=None):
         row_city = row.get("city")
         row_state = row.get("state")
 
-        if area is None:
+        if area is None and location is None:
             if str(row_city or "").strip().casefold() != city.casefold() or row_state != state:
                 continue
 
@@ -2232,6 +2352,9 @@ def _nestrova_browse_rows_v11(rows, index, city, state, max_price, area=None):
             and row_state.isalpha()
             and row_state.isupper()
         ):
+            continue
+
+        if location is not None and not _nestrova_location_matches_v11(row, location):
             continue
 
         item = index.get(" ".join(address.casefold().split()))
@@ -2263,8 +2386,8 @@ def _nestrova_browse_rows_v11(rows, index, city, state, max_price, area=None):
 
         deal = {
             "address": address.strip(),
-            "city": row_city.strip() if area is not None else city,
-            "state": row_state if area is not None else state,
+            "city": row_city.strip() if area is not None or location is not None else city,
+            "state": row_state if area is not None or location is not None else state,
             "listing_price": item["amount"],
             "latitude": lat,
             "longitude": lng,
@@ -2351,6 +2474,11 @@ def _nestrova_find_deals_v11(request, x_nestrova_internal_key, browse):
         area = _nestrova_area_v11(request.map_bounds)
         city, state = "Map area", "US"
 
+    location = _nestrova_browse_location_v11(request, area) if browse else None
+
+    if location is not None:
+        city, state = location["city"], "US"
+
     plan = (
         "pro"
         if request.is_pro
@@ -2376,6 +2504,15 @@ def _nestrova_find_deals_v11(request, x_nestrova_internal_key, browse):
                 for k in ("south", "west", "north", "east")
             )
 
+    if location is not None:
+        import hashlib
+
+        location_digest = hashlib.sha256(
+            location["value"].casefold().encode("utf-8")
+        ).hexdigest()
+
+        search_key += f"|location_v1|{location['scope']}|{location_digest}"
+
     offset = getattr(request, "page_offset", None) if browse else None
     page_size = 25 if request.is_pro else 10
 
@@ -2398,10 +2535,19 @@ def _nestrova_find_deals_v11(request, x_nestrova_internal_key, browse):
             isinstance(page, dict) and page.get("offset") == offset
             and page.get("page_size") == page_size
         )
-        if page_ok and (area is None or (
+        location_ok = location is None or (
+            cached_search.get("search_scope") == location["scope"]
+            and isinstance(cached_search.get("location_value"), str)
+            and cached_search["location_value"].casefold()
+                == location["value"].casefold()
+        )
+
+        if location_ok and page_ok and (area is None or (
             cached_search.get("search_scope") == "viewport"
             and cached_search.get("map_bounds") == area["bounds"]
         )):
+            if location is not None:
+                return {**cached_search, "location_value": location["value"]}
             return cached_search
 
     enforce_usage_limit(
@@ -2429,7 +2575,11 @@ def _nestrova_find_deals_v11(request, x_nestrova_internal_key, browse):
         "https://api.rentcast.io/v1/listings/sale",
         headers=headers,
         params={
-            **(area["params"] if area is not None else {"city": city, "state": state}),
+            **(
+                area["params"] if area is not None
+                else location["params"] if location is not None
+                else {"city": city, "state": state}
+            ),
             "status": "Active",
             "limit": search_limit,
             **({"offset": offset} if offset is not None else {}),
@@ -2475,7 +2625,7 @@ def _nestrova_find_deals_v11(request, x_nestrova_internal_key, browse):
     if browse:
         rows = _nestrova_browse_rows_v11(
             listings, _nestrova_sale_listing_index_v1,
-            city, state, max_price, area
+            city, state, max_price, area, location
         )[:search_limit]
 
         usage = increment_usage(
@@ -2486,7 +2636,12 @@ def _nestrova_find_deals_v11(request, x_nestrova_internal_key, browse):
 
         payload = {
             "mode": "browse",
-            "search_scope": "viewport" if area is not None else "city",
+            "search_scope": (
+                "viewport" if area is not None
+                else location["scope"] if location is not None
+                else "city"
+            ),
+            **({"location_value": location["value"]} if location is not None else {}),
             "map_bounds": area["bounds"] if area is not None else None,
             "city": city,
             "state": state,
