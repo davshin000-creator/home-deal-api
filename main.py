@@ -64,6 +64,12 @@ class RunAlertsRequest(BaseModel):
 # Cost protection + cache helpers
 # -----------------------------
 
+class BrowsePageRequest(FindDealsRequest):
+    map_bounds: dict | None = None
+    page_offset: int = 0
+    expected_page_size: int | None = None
+
+
 class BrowseAreaRequest(FindDealsRequest):
     map_bounds: dict
 
@@ -2323,6 +2329,14 @@ def browse_area_v11(
     return browse_listings_v11(request, x_nestrova_internal_key)
 
 
+@app.post("/find-deals/browse-page")
+def browse_page_v11(
+    request: BrowsePageRequest,
+    x_nestrova_internal_key: str | None = Header(default=None),
+):
+    return browse_listings_v11(request, x_nestrova_internal_key)
+
+
 def _nestrova_find_deals_v11(request, x_nestrova_internal_key, browse):
     request_started_at = time.perf_counter()
 
@@ -2362,16 +2376,32 @@ def _nestrova_find_deals_v11(request, x_nestrova_internal_key, browse):
                 for k in ("south", "west", "north", "east")
             )
 
+    offset = getattr(request, "page_offset", None) if browse else None
+    page_size = 25 if request.is_pro else 10
+
+    if offset is not None:
+        expected = getattr(request, "expected_page_size", None)
+        if (type(offset) is not int or offset < 0 or offset > 3*page_size
+            or offset % page_size or (offset > 0 and expected != page_size)
+            or (expected is not None and expected != page_size)):
+            raise HTTPException(status_code=400, detail="Invalid page or plan changed. Start a new search.")
+        search_key += f"|page_v1|{page_size}|{offset}"
+
     cached_search = get_cached_find_deals(
         request.user_id,
         search_key,
     )
 
     if cached_search and (not browse or _nestrova_browse_cache_ok_v11(cached_search)):
-        if area is None or (
+        page = cached_search.get("pagination")
+        page_ok = offset is None or (
+            isinstance(page, dict) and page.get("offset") == offset
+            and page.get("page_size") == page_size
+        )
+        if page_ok and (area is None or (
             cached_search.get("search_scope") == "viewport"
             and cached_search.get("map_bounds") == area["bounds"]
-        ):
+        )):
             return cached_search
 
     enforce_usage_limit(
@@ -2402,6 +2432,7 @@ def _nestrova_find_deals_v11(request, x_nestrova_internal_key, browse):
             **(area["params"] if area is not None else {"city": city, "state": state}),
             "status": "Active",
             "limit": search_limit,
+            **({"offset": offset} if offset is not None else {}),
             **({"price": f"*:{max_price}"} if browse and max_price > 0 else {}),
         },
         timeout=20,
@@ -2473,6 +2504,17 @@ def _nestrova_find_deals_v11(request, x_nestrova_internal_key, browse):
             "search_cache_status": "miss",
             "usage_charged": True,
         }
+
+        if offset is not None:
+            full = len(listings) == page_size
+            capped = full and offset >= 3*page_size
+            payload["pagination"] = {
+                "offset": offset,
+                "page_size": page_size,
+                "provider_count": len(listings),
+                "next_offset": offset + page_size if full and not capped else None,
+                "end_reason": "page_cap" if capped else None if full else "provider_end",
+            }
 
         save_cached_find_deals(
             request.user_id, search_key,
