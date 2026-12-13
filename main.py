@@ -70,6 +70,7 @@ class BrowsePageRequest(FindDealsRequest):
     expected_page_size: int | None = None
     zip_code: str | None = None
     property_address: str | None = None
+    listing_filters: dict | None = None
 
 
 class BrowseAreaRequest(FindDealsRequest):
@@ -2316,7 +2317,132 @@ def _nestrova_location_matches_v11(row, location):
     )
 
 
-def _nestrova_browse_rows_v11(rows, index, city, state, max_price, area=None, location=None):
+def _nestrova_listing_filters_v11(raw, max_price):
+
+    if raw is None:
+        return {}
+
+    if not isinstance(raw, dict):
+        raise HTTPException(status_code=400, detail="Invalid search filters.")
+
+    ranges = {
+        "min_price": (1, 9007199254740991, 1),
+        "min_beds": (1, 100, 1),
+        "min_baths": (0.5, 100, 0.5),
+        "min_sqft": (1, 1000000, 1),
+        "min_year": (1600, 2100, 1)
+    }
+
+    types = {
+        "Single Family", "Condo", "Townhouse",
+        "Manufactured", "Multi-Family", "Apartment", "Land"
+    }
+
+    result = {}
+
+    for key, value in raw.items():
+
+        if key == "property_type":
+
+            if not isinstance(value, str) or value not in types:
+                raise HTTPException(status_code=400, detail="Invalid property type.")
+
+            result[key] = value
+            continue
+
+        if key not in ranges:
+            raise HTTPException(status_code=400, detail="Unsupported search filter.")
+
+        low, high, step = ranges[key]
+
+        if (
+            type(value) not in (int, float)
+            or not low <= value <= high
+            or value % step != 0
+        ):
+            raise HTTPException(status_code=400, detail="Invalid numeric search filter.")
+
+        result[key] = int(value) if value == int(value) else value
+
+    if max_price > 0 and result.get("min_price", 0) > max_price:
+        raise HTTPException(status_code=400, detail="Minimum price exceeds maximum price.")
+
+    return result
+
+
+def _nestrova_filter_params_v11(filters, max_price, exact_address=False):
+
+    result = {}
+
+    if exact_address:
+
+        # Preserve existing F3 exact-address provider behavior.
+        # New attribute constraints are verified against returned data.
+        if max_price > 0:
+            result["price"] = f"*:{max_price}"
+
+        return result
+
+    minimum = filters.get("min_price")
+
+    if minimum is not None or max_price > 0:
+        result["price"] = (
+            f"{minimum if minimum is not None else '*'}:"
+            f"{max_price if max_price > 0 else '*'}"
+        )
+
+    mapping = {
+        "min_beds": "bedrooms",
+        "min_baths": "bathrooms",
+        "min_sqft": "squareFootage",
+        "min_year": "yearBuilt"
+    }
+
+    for key, provider_key in mapping.items():
+        if key in filters:
+            result[provider_key] = f"{filters[key]}:*"
+
+    if "property_type" in filters:
+        result["propertyType"] = filters["property_type"]
+
+    return result
+
+
+def _nestrova_matches_filters_v11(row, price, filters):
+
+    if price < filters.get("min_price", 0):
+        return False
+
+    if (
+        "property_type" in filters and
+        row.get("propertyType") != filters["property_type"]
+    ):
+        return False
+
+    mapping = {
+        "min_beds": ("bedrooms", 100),
+        "min_baths": ("bathrooms", 100),
+        "min_sqft": ("squareFootage", 1000000),
+        "min_year": ("yearBuilt", 2100)
+    }
+
+    for key, (field, maximum) in mapping.items():
+
+        if key not in filters:
+            continue
+
+        value = row.get(field)
+
+        if (
+            type(value) not in (int, float)
+            or not filters[key] <= value <= maximum
+        ):
+            return False
+
+    return True
+
+
+def _nestrova_browse_rows_v11(rows, index, city, state, max_price, area=None, location=None, filters=None):
     import math
     if not isinstance(rows, list):
         raise HTTPException(status_code=502, detail="Invalid listing response.")
@@ -2360,6 +2486,9 @@ def _nestrova_browse_rows_v11(rows, index, city, state, max_price, area=None, lo
         item = index.get(" ".join(address.casefold().split()))
 
         if not isinstance(item, dict) or (max_price > 0 and item["amount"] > max_price):
+            continue
+
+        if filters and not _nestrova_matches_filters_v11(row, item["amount"], filters):
             continue
 
         pid = item["provider_property_id"]
@@ -2475,6 +2604,9 @@ def _nestrova_find_deals_v11(request, x_nestrova_internal_key, browse):
         city, state = "Map area", "US"
 
     location = _nestrova_browse_location_v11(request, area) if browse else None
+    filters = _nestrova_listing_filters_v11(
+        getattr(request, "listing_filters", None), max_price
+    ) if browse else {}
 
     if location is not None:
         city, state = location["city"], "US"
@@ -2513,6 +2645,13 @@ def _nestrova_find_deals_v11(request, x_nestrova_internal_key, browse):
 
         search_key += f"|location_v1|{location['scope']}|{location_digest}"
 
+    if filters:
+        import hashlib, json
+        canonical = json.dumps(filters, sort_keys=True, separators=(",", ":"))
+        search_key += "|filters_v1|" + hashlib.sha256(
+            canonical.encode("utf-8")
+        ).hexdigest()
+
     offset = getattr(request, "page_offset", None) if browse else None
     page_size = 25 if request.is_pro else 10
 
@@ -2542,7 +2681,9 @@ def _nestrova_find_deals_v11(request, x_nestrova_internal_key, browse):
                 == location["value"].casefold()
         )
 
-        if location_ok and page_ok and (area is None or (
+        filters_ok = not filters or cached_search.get("listing_filters") == filters
+
+        if filters_ok and location_ok and page_ok and (area is None or (
             cached_search.get("search_scope") == "viewport"
             and cached_search.get("map_bounds") == area["bounds"]
         )):
@@ -2583,7 +2724,10 @@ def _nestrova_find_deals_v11(request, x_nestrova_internal_key, browse):
             "status": "Active",
             "limit": search_limit,
             **({"offset": offset} if offset is not None else {}),
-            **({"price": f"*:{max_price}"} if browse and max_price > 0 else {}),
+            **(_nestrova_filter_params_v11(
+                filters, max_price,
+                location is not None and location["scope"] == "address"
+            ) if browse else {}),
         },
         timeout=20,
         **({"allow_redirects": False} if browse else {}),
@@ -2625,7 +2769,7 @@ def _nestrova_find_deals_v11(request, x_nestrova_internal_key, browse):
     if browse:
         rows = _nestrova_browse_rows_v11(
             listings, _nestrova_sale_listing_index_v1,
-            city, state, max_price, area, location
+            city, state, max_price, area, location, filters
         )[:search_limit]
 
         usage = increment_usage(
@@ -2636,6 +2780,7 @@ def _nestrova_find_deals_v11(request, x_nestrova_internal_key, browse):
 
         payload = {
             "mode": "browse",
+            **({"listing_filters": filters} if filters else {}),
             "search_scope": (
                 "viewport" if area is not None
                 else location["scope"] if location is not None
