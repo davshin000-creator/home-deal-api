@@ -2546,6 +2546,448 @@ def _nestrova_browse_cache_ok_v11(payload):
     except (KeyError, TypeError, ValueError, AttributeError):
         return False
 
+class PropertyRecordRequestV11(BaseModel):
+    address: str
+    property_id: str
+    mode: str = "cached"
+    user_id: str | None = None
+    is_pro: bool = False
+
+
+def _nestrova_record_number_v11(value, minimum=0.01, maximum=1e12):
+
+    if type(value) not in (int, float):
+        return None
+
+    if not minimum <= value <= maximum:
+        return None
+
+    result = round(value, 2)
+
+    return result if result >= minimum else None
+
+
+def _nestrova_record_day_v11(value, today):
+
+    from datetime import datetime
+
+    if not isinstance(value, str):
+        return None
+
+    if not re.match(r"^\d{4}-\d{2}-\d{2}(?:$|T)", value):
+        return None
+
+    try:
+        day = datetime.fromisoformat(
+            value.replace("Z", "+00:00")
+        ).date()
+
+        return day.isoformat() if day <= today else None
+
+    except (ValueError, OverflowError):
+        return None
+
+
+def _nestrova_record_identity_v11(row, pid, parsed):
+
+    if not isinstance(row, dict) or row.get("id") != pid:
+        return False
+
+    actual = _nestrova_parse_address_v11(
+        row.get("formattedAddress")
+    )
+
+    return bool(
+        actual
+        and actual["value"].casefold() == parsed["value"].casefold()
+        and row.get("state") == parsed["state"]
+        and row.get("zipCode") == parsed["zip"]
+        and str(row.get("city") or "").strip().casefold()
+            == parsed["city"].casefold()
+    )
+
+
+def _nestrova_record_projection_v11(row, pid, parsed, now):
+
+    if not _nestrova_record_identity_v11(row, pid, parsed):
+        raise HTTPException(
+            status_code=502,
+            detail="Property identity could not be verified."
+        )
+
+    today = now.date()
+    sales = {}
+
+    def add_sale(day, amount):
+
+        if day is None or amount is None:
+            return
+
+        if day not in sales:
+            sales[day] = amount
+
+        elif sales[day] != amount:
+            sales[day] = None
+
+    raw_history = row.get("history")
+
+    if isinstance(raw_history, dict):
+
+        for day, entry in raw_history.items():
+
+            if not isinstance(entry, dict):
+                continue
+
+            if entry.get("event") != "Sale":
+                continue
+
+            verified_day = _nestrova_record_day_v11(
+                entry.get("date"), today
+            )
+
+            if verified_day != day:
+                continue
+
+            add_sale(
+                verified_day,
+                _nestrova_record_number_v11(entry.get("price"))
+            )
+
+    add_sale(
+        _nestrova_record_day_v11(row.get("lastSaleDate"), today),
+        _nestrova_record_number_v11(row.get("lastSalePrice"))
+    )
+
+    history = [
+        {"date": day, "amount": amount}
+        for day, amount in sorted(sales.items(), reverse=True)
+        if amount is not None
+    ][:20]
+
+    taxes = []
+
+    raw_taxes = row.get("propertyTaxes")
+
+    if isinstance(raw_taxes, dict):
+
+        for key, item in raw_taxes.items():
+
+            if not isinstance(item, dict):
+                continue
+
+            year = item.get("year")
+
+            if (
+                type(year) is not int
+                or str(year) != key
+                or not 1900 <= year <= today.year
+            ):
+                continue
+
+            amount = _nestrova_record_number_v11(
+                item.get("total"), 0
+            )
+
+            if amount is not None:
+                taxes.append({"year": year, "amount": amount})
+
+    taxes.sort(key=lambda item: item["year"], reverse=True)
+
+    hoa = row.get("hoa")
+    hoa = hoa if isinstance(hoa, dict) else {}
+
+    year = row.get("yearBuilt")
+
+    year = year if (
+        type(year) is int and 1600 <= year <= 2100
+    ) else None
+
+    # Explicit allowlist. Never retain raw owner records.
+    return {
+        "schema_version": 1,
+        "kind": "record",
+        "currency": "USD",
+        "source": "RentCast property records",
+        "property_id": pid,
+        "address": parsed["value"],
+        "fetched_at": now.isoformat(),
+        "sale_history": history,
+        "conflicting_sale_dates_omitted": any(
+            amount is None for amount in sales.values()
+        ),
+        "facts": {
+            "lot_sqft": _nestrova_record_number_v11(
+                row.get("lotSize"), 1, 1e9
+            ),
+            "year_built": year,
+            "hoa_monthly": _nestrova_record_number_v11(
+                hoa.get("fee"), 0
+            ),
+            "annual_tax": taxes[0] if taxes else None,
+        }
+    }
+
+
+def _nestrova_record_cache_key_v11(pid, parsed):
+
+    import hashlib
+    import json
+
+    identity = json.dumps(
+        [pid, parsed["value"].casefold()],
+        ensure_ascii=False,
+        separators=(",", ":")
+    )
+
+    return "nestrova_property_record_v1|" + hashlib.sha256(
+        identity.encode("utf-8")
+    ).hexdigest()
+
+
+def _nestrova_record_cache_valid_v11(value, pid, parsed, now):
+
+    from datetime import datetime, timedelta
+
+    if not isinstance(value, dict):
+        return False
+
+    if (
+        value.get("schema_version") != 1
+        or value.get("kind") != "record"
+        or value.get("currency") != "USD"
+        or value.get("source") != "RentCast property records"
+        or value.get("property_id") != pid
+        or not isinstance(value.get("address"), str)
+        or value["address"].casefold() != parsed["value"].casefold()
+        or not isinstance(value.get("sale_history"), list)
+        or len(value["sale_history"]) > 20
+        or not isinstance(value.get("facts"), dict)
+    ):
+        return False
+
+    try:
+        fetched = datetime.fromisoformat(value["fetched_at"])
+
+        if fetched.tzinfo is None:
+            return False
+
+        return timedelta(0) <= now-fetched <= timedelta(hours=24)
+
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return False
+
+
+@app.post("/property-records")
+def property_records_v11(
+    request: PropertyRecordRequestV11,
+    x_nestrova_internal_key: str | None = Header(default=None),
+):
+
+    import os
+    import hmac
+    from datetime import datetime, timezone
+    from urllib.parse import quote
+
+    configured = os.environ.get("NESTROVA_INTERNAL_API_KEY", "")
+
+    if not configured.strip():
+        raise HTTPException(
+            status_code=503,
+            detail="Property records are not configured."
+        )
+
+    if (
+        not x_nestrova_internal_key
+        or not hmac.compare_digest(
+            configured.encode(),
+            x_nestrova_internal_key.encode()
+        )
+        or not request.user_id
+    ):
+        raise HTTPException(
+            status_code=401,
+            detail="Sign in required."
+        )
+
+    verify_internal_request(x_nestrova_internal_key)
+
+    parsed = _nestrova_parse_address_v11(request.address)
+    pid = request.property_id
+
+    if (
+        parsed is None
+        or not isinstance(pid, str)
+        or not 0 < len(pid) <= 400
+        or pid != pid.strip()
+        or pid in (".", "..")
+        or re.search(r"[\x00-\x1f\x7f/\\%]", pid)
+        or request.mode not in ("cached", "full")
+    ):
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid property record request."
+        )
+
+    now = datetime.now(timezone.utc)
+
+    cache_key = _nestrova_record_cache_key_v11(pid, parsed)
+
+    market_key = make_property_data_cache_key(
+        parsed["value"]
+    )
+
+    keys = [cache_key]
+
+    if request.mode == "cached":
+        keys.append(market_key)
+
+    cached = get_cached_properties(keys)
+
+    stored = cached.get(cache_key)
+
+    if _nestrova_record_cache_valid_v11(stored, pid, parsed, now):
+
+        fields = (
+            "schema_version", "kind", "currency", "source",
+            "property_id", "fetched_at", "sale_history",
+            "conflicting_sale_dates_omitted", "facts"
+        )
+
+        return {
+            **{key: stored.get(key) for key in fields},
+            "address": parsed["value"],
+            "cache_status": "hit",
+            "usage_charged": False
+        }
+
+    if request.mode == "cached":
+
+        market = cached.get(market_key)
+        market = market if isinstance(market, dict) else {}
+
+        data = market.get("value_data")
+        data = data if isinstance(data, dict) else {}
+
+        subject = data.get("subjectProperty")
+
+        if _nestrova_record_identity_v11(subject, pid, parsed):
+
+            evidence = _nestrova_price_evidence_v1(
+                parsed["value"], 0, data, market
+            )
+
+            sale = evidence.get("last_recorded_sale")
+
+            if isinstance(sale, dict):
+
+                return {
+                    "kind": "cached_sale",
+                    "currency": "USD",
+                    "source": "RentCast subjectProperty (cached AVM)",
+                    "property_id": pid,
+                    "address": parsed["value"],
+                    "sale_history": [{
+                        "date": sale["date"],
+                        "amount": sale["amount"]
+                    }],
+                    "facts": {},
+                    "fetched_at": None,
+                    "cache_status": "hit",
+                    "usage_charged": False
+                }
+
+        return {
+            "kind": "missing",
+            "reason": "cache_miss",
+            "currency": "USD",
+            "property_id": pid,
+            "address": parsed["value"],
+            "sale_history": [],
+            "facts": {},
+            "usage_charged": False
+        }
+
+    # Retain existing per-user search allowance policy.
+    # No paid provider call before quota verification.
+    enforce_usage_limit(
+        user_id=request.user_id,
+        action="find_deals",
+        is_pro=request.is_pro
+    )
+
+    url = (
+        "https://api.rentcast.io/v1/properties/"
+        + quote(pid, safe="")
+    )
+
+    try:
+        response = requests.get(
+            url,
+            headers=headers,
+            timeout=20,
+            allow_redirects=False
+        )
+
+    except Exception:
+        raise HTTPException(
+            status_code=502,
+            detail="Property record provider is unavailable."
+        )
+
+    if response.status_code == 404:
+
+        return {
+            "kind": "missing",
+            "reason": "not_found",
+            "currency": "USD",
+            "property_id": pid,
+            "address": parsed["value"],
+            "sale_history": [],
+            "facts": {},
+            "usage_charged": False
+        }
+
+    if response.status_code != 200:
+        raise HTTPException(
+            status_code=502,
+            detail="Property record provider is unavailable."
+        )
+
+    # A successful provider request consumes one existing search.
+    increment_usage(
+        user_id=request.user_id,
+        action="find_deals",
+        is_pro=request.is_pro
+    )
+
+    try:
+        row = response.json()
+
+    except Exception:
+        raise HTTPException(
+            status_code=502,
+            detail="Invalid property record response."
+        )
+
+    result = _nestrova_record_projection_v11(
+        row, pid, parsed, datetime.now(timezone.utc)
+    )
+
+    # Store only the allowlisted projection, not the raw response.
+    save_cached_property(
+        cache_key,
+        parsed["value"],
+        0,
+        result
+    )
+
+    return {
+        **result,
+        "cache_status": "miss",
+        "usage_charged": True
+    }
+
+
 @app.post("/find-deals")
 def find_deals(
     request: FindDealsRequest,
