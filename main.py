@@ -2953,13 +2953,6 @@ def property_records_v11(
             detail="Property record provider is unavailable."
         )
 
-    # A successful provider request consumes one existing search.
-    increment_usage(
-        user_id=request.user_id,
-        action="find_deals",
-        is_pro=request.is_pro
-    )
-
     try:
         row = response.json()
 
@@ -2973,6 +2966,20 @@ def property_records_v11(
         row, pid, parsed, datetime.now(timezone.utc)
     )
 
+    # Count one user search only after verifying the property and its data.
+    # An explicitly reported zero tax or HOA fee is a valid observation.
+    facts = result["facts"]
+    has_records = bool(result["sale_history"]) or any(
+        facts.get(field) is not None
+        for field in ("annual_tax", "hoa_monthly", "lot_sqft", "year_built")
+    )
+    if has_records:
+        increment_usage(
+            user_id=request.user_id,
+            action="find_deals",
+            is_pro=request.is_pro
+        )
+
     # Store only the allowlisted projection, not the raw response.
     save_cached_property(
         cache_key,
@@ -2984,7 +2991,7 @@ def property_records_v11(
     return {
         **result,
         "cache_status": "miss",
-        "usage_charged": True
+        "usage_charged": has_records
     }
 
 
