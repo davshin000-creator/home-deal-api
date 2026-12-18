@@ -3019,6 +3019,44 @@ def property_records_v11(
     }
 
 
+@app.post("/internal/sale-refresh")
+def sale_refresh_v12w(
+    request: dict,
+    x_nestrova_internal_key: str | None = Header(default=None),
+):
+    from sale_refresh_v12w import RefreshError, authorize, collect, rpc_client
+
+    try:
+        authorize(os.getenv("NESTROVA_INTERNAL_API_KEY"), x_nestrova_internal_key)
+        if set(request) != {"mode"} or request.get("mode") not in ("run", "status"):
+            raise RefreshError("invalid_request", 400)
+        mode = request["mode"]
+        if mode == "run" and (not API_KEY or not API_KEY.strip()):
+            raise RefreshError("provider_not_configured", 503)
+        rpc = rpc_client(requests.post, SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY)
+
+        def fetch_record(address):
+            return requests.get(
+                "https://api.rentcast.io/v1/properties",
+                params={"address": address},
+                headers={"X-Api-Key": API_KEY, "Accept": "application/json"},
+                timeout=(5, 20),
+                allow_redirects=False,
+            )
+
+        return collect(
+            mode, rpc=rpc, fetch_record=fetch_record,
+            parse_address=_nestrova_parse_address_v11,
+            project_record=_nestrova_record_projection_v11,
+            cache_key=_nestrova_record_cache_key_v11,
+            now=lambda: datetime.now(timezone.utc),
+        )
+    except RefreshError as error:
+        raise HTTPException(status_code=error.status, detail="Sale refresh " + error.code + ".") from None
+    except Exception:
+        raise HTTPException(status_code=502, detail="Sale refresh could not be confirmed.") from None
+
+
 @app.post("/find-deals")
 def find_deals(
     request: FindDealsRequest,
