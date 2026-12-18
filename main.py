@@ -206,6 +206,7 @@ def make_property_data_cache_key(address):
 def make_cache_key(address, listing_price, down_payment_percent=25, interest_rate=6.5, loan_term_years=30):
     normalized_address = normalize_address(address)
     return (
+        f"analysis_v2|"
         f"{normalized_address}|"
         f"price:{round(float(listing_price), 2)}|"
         f"down:{round(float(down_payment_percent), 2)}|"
@@ -665,9 +666,21 @@ def calculate_monthly_mortgage(listing_price, down_payment_percent, interest_rat
     return monthly_payment, loan_amount, down_payment
 
 
+def _nestrova_construction_year_v2(value):
+    """Return a reported construction year, without inventing a missing one."""
+    if type(value) not in (int, float):
+        return None
+    if not 1600 <= value <= 2100:
+        return None
+    if value != int(value):
+        return None
+    return int(value)
+
+
 def calculate_deal_score(discount_percent, gross_rent_yield, year_built, cash_flow):
     score = 0
     reasons = []
+    year_built = _nestrova_construction_year_v2(year_built)
 
     if discount_percent >= 10:
         score += 40
@@ -694,7 +707,9 @@ def calculate_deal_score(discount_percent, gross_rent_yield, year_built, cash_fl
     else:
         reasons.append("Low rental yield (+0)")
 
-    if year_built >= 2015:
+    if year_built is None:
+        reasons.append("Construction year unavailable; no age adjustment applied (+0)")
+    elif year_built >= 2015:
         score += 15
         reasons.append("Relatively new property (+15)")
     elif year_built >= 2000:
@@ -702,7 +717,7 @@ def calculate_deal_score(discount_percent, gross_rent_yield, year_built, cash_fl
         reasons.append("Built after 2000 (+10)")
     elif year_built >= 1980:
         score += 5
-        reasons.append("Older but acceptable condition (+5)")
+        reasons.append("Built between 1980 and 1999 (+5)")
     else:
         score -= 5
         reasons.append("Aging property (-5)")
@@ -726,6 +741,7 @@ def calculate_deal_score(discount_percent, gross_rent_yield, year_built, cash_fl
 def calculate_forecast_score(discount_percent, gross_rent_yield, deal_score, cash_flow, year_built):
     score = 50
     reasons = []
+    year_built = _nestrova_construction_year_v2(year_built)
 
     if discount_percent >= 10:
         score += 18
@@ -767,7 +783,9 @@ def calculate_forecast_score(discount_percent, gross_rent_yield, deal_score, cas
         score -= 10
         reasons.append("Weak cash flow may reduce investment attractiveness.")
 
-    if year_built >= 2015:
+    if year_built is None:
+        reasons.append("Construction year unavailable; age-based adjustment omitted.")
+    elif year_built >= 2015:
         score += 5
         reasons.append("Newer property may reduce maintenance risk.")
     elif year_built < 1980:
@@ -793,6 +811,7 @@ def calculate_forecast_score(discount_percent, gross_rent_yield, deal_score, cas
 def calculate_neighborhood_score(gross_rent_yield, cash_flow, year_built, deal_score, forecast_score):
     score = 50
     reasons = []
+    year_built = _nestrova_construction_year_v2(year_built)
 
     if gross_rent_yield >= 6:
         score += 15
@@ -814,12 +833,14 @@ def calculate_neighborhood_score(gross_rent_yield, cash_flow, year_built, deal_s
         score -= 10
         reasons.append("Negative cash flow may create holding risk.")
 
-    if year_built >= 2015:
+    if year_built is None:
+        reasons.append("Construction year unavailable; age-based adjustment omitted.")
+    elif year_built >= 2015:
         score += 12
         reasons.append("Newer property may reduce repair and maintenance risk.")
     elif year_built >= 2000:
         score += 8
-        reasons.append("Relatively modern property condition.")
+        reasons.append("Reported construction year is 2000 or later.")
     elif year_built < 1980:
         score -= 8
         reasons.append("Older property may require more maintenance review.")
@@ -1096,13 +1117,14 @@ def calculate_overall_score(deal_score, forecast_score, neighborhood_score):
 
 def generate_summary(status, gross_rent_yield, year_built, cash_flow):
     summary = ""
+    year_built = _nestrova_construction_year_v2(year_built)
 
     if status == "UNDERVALUED":
-        summary += "This property appears to be priced below its estimated fair value. "
+        summary += "The analysis input price is below estimated market value. "
     elif status == "OVERPRICED":
-        summary += "This property appears to be priced above its estimated fair value. "
+        summary += "The analysis input price is above estimated market value. "
     else:
-        summary += "This property appears fairly priced based on available data. "
+        summary += "The analysis input price is close to estimated market value. "
 
     if gross_rent_yield >= 5:
         summary += "The rental yield is attractive for investment purposes. "
@@ -1116,7 +1138,9 @@ def generate_summary(status, gross_rent_yield, year_built, cash_flow):
     else:
         summary += "The estimated monthly cash flow is negative based on the assumptions provided. "
 
-    if year_built >= 2015:
+    if year_built is None:
+        summary += "Construction year is unavailable; building age and condition require verification."
+    elif year_built >= 2015:
         summary += "The property is relatively new, which may reduce maintenance costs."
     elif year_built >= 2000:
         summary += "The property is not very old, but maintenance costs should still be reviewed."
@@ -1148,7 +1172,7 @@ def generate_home_report(
     strengths = []
 
     if status == "UNDERVALUED":
-        strengths.append("The asking price appears below estimated market value.")
+        strengths.append("The analysis input price is below estimated market value.")
 
     if gross_rent_yield >= 4:
         strengths.append("The property has healthy rental potential.")
@@ -1159,7 +1183,7 @@ def generate_home_report(
     risks = []
 
     if status == "OVERPRICED":
-        risks.append("The asking price appears higher than estimated market value.")
+        risks.append("The analysis input price is above estimated market value.")
 
     if monthly_cash_flow < 0:
         risks.append("Estimated monthly ownership cost exceeds rental income.")
@@ -1204,7 +1228,7 @@ def generate_negotiation_strategy(
     """
     Nestrova Negotiation AI.
 
-    Uses the subject listing price, AI fair value,
+    Uses the analysis input price, AI fair value,
     and ranked comparable prices to estimate an
     opening offer, target price, and walk-away price.
     """
@@ -1285,7 +1309,7 @@ def generate_negotiation_strategy(
         )
 
         strategy_reasons.append(
-            "The asking price already appears below AI fair value."
+            "The analysis input price is below estimated market value."
         )
         strategy_reasons.append(
             "Use a modest opening discount to avoid losing a strong-value property."
@@ -1305,7 +1329,7 @@ def generate_negotiation_strategy(
         )
 
         strategy_reasons.append(
-            "The property appears close to fair value, leaving room for measured negotiation."
+            "The analysis input price is close to estimated market value, leaving room for measured negotiation."
         )
         strategy_reasons.append(
             "Comparable pricing should be used to support incremental counteroffers."
@@ -1330,7 +1354,7 @@ def generate_negotiation_strategy(
         )
 
         strategy_reasons.append(
-            "The current asking price appears above AI fair value."
+            "The analysis input price is above estimated market value."
         )
         strategy_reasons.append(
             "The offer should remain disciplined unless inspection or market evidence justifies a premium."
@@ -1339,25 +1363,25 @@ def generate_negotiation_strategy(
     if comparable_median:
         if listing_price < comparable_median:
             strategy_reasons.append(
-                "The subject listing is below the median price of the strongest comparables."
+                "The analysis input price is below the median asking price of the strongest comparables."
             )
         elif listing_price > comparable_median:
             strategy_reasons.append(
-                "The subject listing is above the median price of the strongest comparables."
+                "The analysis input price is above the median asking price of the strongest comparables."
             )
         else:
             strategy_reasons.append(
-                "The subject listing is aligned with the comparable median."
+                "The analysis input price is aligned with the comparable median asking price."
             )
 
     if best_match_price:
         if listing_price < best_match_price:
             strategy_reasons.append(
-                "The best-match comparable is priced above the subject property."
+                "The best-match comparable asking price is above the analysis input price."
             )
         elif listing_price > best_match_price:
             strategy_reasons.append(
-                "The best-match comparable is priced below the subject property."
+                "The best-match comparable asking price is below the analysis input price."
             )
 
     opening_offer = max(
@@ -1549,9 +1573,8 @@ def analyze_single_property_uncached(address, listing_price, down_payment_percen
         value_data.get("subjectProperty") or {}
     )
 
-    year_built = subject_property.get(
-        "yearBuilt",
-        1990,
+    year_built = _nestrova_construction_year_v2(
+        subject_property.get("yearBuilt"),
     )
 
     monthly_rent = rent_data.get("rent")
@@ -1637,6 +1660,7 @@ def analyze_single_property_uncached(address, listing_price, down_payment_percen
     )
 
     return {
+        "analysis_schema_version": 2,
         "price_evidence": _nestrova_price_evidence_v1(
             address, listing_price, value_data, market_data,
         ),
@@ -1649,7 +1673,7 @@ def analyze_single_property_uncached(address, listing_price, down_payment_percen
         "bedrooms": subject_property.get("bedrooms"),
         "bathrooms": subject_property.get("bathrooms"),
         "square_footage": subject_property.get("squareFootage"),
-        "year_built": subject_property.get("yearBuilt"),
+        "year_built": year_built,
         "latitude": subject_property.get("latitude"),
         "longitude": subject_property.get("longitude"),
         "estimated_monthly_rent": round(monthly_rent, 2),
@@ -3072,6 +3096,9 @@ def _nestrova_find_deals_v11(request, x_nestrova_internal_key, browse):
         max_price,
         plan,
     )
+
+    if not browse:
+        search_key += "|analysis_v2"
 
     if browse:
         if not city or len(city)>100 or len(state)!=2 or not state.isascii() or not state.isalpha() or max_price<0:
