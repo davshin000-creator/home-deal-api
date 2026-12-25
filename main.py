@@ -3092,6 +3092,255 @@ def browse_area_v11(
     return browse_listings_v11(request, x_nestrova_internal_key)
 
 
+
+from pydantic import StrictInt, StrictStr
+
+
+class GuestBrowsePreviewRequestV16(BaseModel):
+    city: StrictStr
+    state: StrictStr
+    max_price: StrictInt
+    zip_code: StrictStr | None = None
+    guest_key: StrictStr
+
+    class Config:
+        extra = "forbid"
+
+
+@app.post("/find-deals/guest-preview")
+def guest_browse_preview_v16(
+    request: GuestBrowsePreviewRequestV16,
+    x_nestrova_internal_key: str | None = Header(default=None),
+):
+    import os
+    import re
+    import hmac
+    from urllib.parse import urlparse
+
+    configured = os.environ.get("NESTROVA_INTERNAL_API_KEY", "")
+
+    if not configured.strip():
+        raise HTTPException(
+            status_code=503,
+            detail="Listing search is not configured."
+        )
+
+    if (
+        not x_nestrova_internal_key
+        or not hmac.compare_digest(
+            configured.encode(),
+            x_nestrova_internal_key.encode()
+        )
+    ):
+        raise HTTPException(
+            status_code=401,
+            detail="Unauthorized listing search."
+        )
+
+    # Disabled unless explicitly enabled.
+    try:
+        month_cap = int(
+            os.environ.get(
+                "NESTROVA_GUEST_BROWSE_MONTHLY_CAP", "0"
+            )
+        )
+    except (ValueError, TypeError):
+        month_cap = 0
+
+    if (
+        os.environ.get("NESTROVA_GUEST_BROWSE_ENABLED") != "1"
+        or not 1 <= month_cap <= 20
+    ):
+        raise HTTPException(
+            status_code=401,
+            detail="Guest preview is unavailable. Sign in free to search."
+        )
+
+    if not re.fullmatch(r"[0-9a-f]{64}", request.guest_key):
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid guest preview identity."
+        )
+
+    city = request.city.strip().title()
+    state = request.state.strip().upper()
+    max_price = request.max_price
+
+    location = _nestrova_browse_location_v11(request, None)
+
+    if location is not None:
+        city, state = location["city"], "US"
+
+    if (
+        not city
+        or len(city) > 100
+        or not re.fullmatch(r"[A-Z]{2}", state)
+        or type(max_price) is not int
+        or not 0 <= max_price <= 9007199254740991
+    ):
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid listing search criteria."
+        )
+
+    # Guest quota is enforced at the backend, directly
+    # before the listing provider can be contacted.
+    db_url = (
+        os.environ.get("SUPABASE_URL")
+        or os.environ.get("NEXT_PUBLIC_SUPABASE_URL")
+        or ""
+    ).rstrip("/")
+
+    db_key = (
+        os.environ.get(
+            "NESTROVA_GUEST_BROWSE_SUPABASE_SERVICE_ROLE_KEY"
+        )
+        or os.environ.get("SUPABASE_SERVICE_ROLE_KEY")
+        or os.environ.get("SUPABASE_SERVICE_KEY")
+        or ""
+    )
+
+    parsed = urlparse(db_url)
+
+    if (
+        parsed.scheme != "https"
+        or not parsed.hostname
+        or parsed.username
+        or parsed.password
+        or parsed.query
+        or parsed.fragment
+        or parsed.path not in ("", "/")
+        or not db_key.strip()
+    ):
+        raise HTTPException(
+            status_code=503,
+            detail="Guest preview is temporarily unavailable."
+        )
+
+    try:
+        reservation = requests.post(
+            db_url
+            + "/rest/v1/rpc/reserve_nestrova_guest_browse_v16",
+            headers={
+                "apikey": db_key,
+                "Authorization": "Bearer " + db_key,
+                "Content-Type": "application/json"
+            },
+            json={
+                "p_guest_key": request.guest_key,
+                "p_month_cap": month_cap
+            },
+            timeout=8,
+            allow_redirects=False
+        )
+
+        if reservation.status_code != 200:
+            raise ValueError("quota unavailable")
+
+        allowed = reservation.json()
+
+        if type(allowed) is not bool:
+            raise ValueError("invalid quota response")
+
+    except Exception:
+        raise HTTPException(
+            status_code=503,
+            detail="Guest preview is temporarily unavailable."
+        )
+
+    if not allowed:
+        raise HTTPException(
+            status_code=429,
+            detail="Preview allowance reached. Sign in free to continue."
+        )
+
+    # One reserved attempt = at most one provider request.
+    # No retry, member cache, usage mutation or analysis.
+    try:
+        provider = requests.get(
+            "https://api.rentcast.io/v1/listings/sale",
+            headers=headers,
+            params={
+                **(
+                    location["params"]
+                    if location is not None
+                    else {"city": city, "state": state}
+                ),
+                "status": "Active",
+                "limit": 10,
+                "offset": 0,
+                **_nestrova_filter_params_v11(
+                    {}, max_price, False
+                ),
+            },
+            timeout=20,
+            allow_redirects=False
+        )
+
+        if provider.status_code != 200:
+            raise ValueError("provider unavailable")
+
+        listings = provider.json()
+
+        if not isinstance(listings, list) or len(listings) > 10:
+            raise ValueError("invalid provider response")
+
+        index = _nestrova_listing_snapshot_v1(listings)
+
+        rows = _nestrova_browse_rows_v11(
+            listings,
+            index,
+            city,
+            state,
+            max_price,
+            None,
+            location,
+            {}
+        )[:10]
+
+    except Exception:
+        raise HTTPException(
+            status_code=502,
+            detail="Listing provider unavailable."
+        )
+
+    full = len(listings) == 10
+
+    return {
+        "guest_preview": True,
+        "mode": "browse",
+        "search_scope": (
+            location["scope"] if location else "city"
+        ),
+        **(
+            {"location_value": location["value"]}
+            if location else {}
+        ),
+        "map_bounds": None,
+        "city": city,
+        "state": state,
+        "max_price": max_price,
+        "plan": "free",
+        "result_limit": 10,
+        "search_limit": 10,
+        "max_new_analyses": 0,
+        "new_analysis_count": 0,
+        "total_analyzed": 0,
+        "deals": rows,
+        "provider_count": len(listings),
+        "returned_count": len(rows),
+        "search_cache_status": "miss",
+        "usage_charged": False,
+        "pagination": {
+            "offset": 0,
+            "page_size": 10,
+            "provider_count": len(listings),
+            "next_offset": 10 if full else None,
+            "end_reason": None if full else "provider_end"
+        }
+    }
+
+
 @app.post("/find-deals/browse-page")
 def browse_page_v11(
     request: BrowsePageRequest,
