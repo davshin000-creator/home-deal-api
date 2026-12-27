@@ -1,5 +1,9 @@
 """Bounded sale-record collector. All paid work requires a prior DB reservation."""
 
+from rentcast_budget_v17 import install_guard_v17
+install_guard_v17()
+
+
 import hmac
 import re
 from datetime import datetime, timedelta, timezone

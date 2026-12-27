@@ -1,3 +1,13 @@
+
+from rentcast_budget_v17 import (
+    install_guard_v17,
+    guest_get_v17,
+    read_preview_v17,
+    publish_preview_v17,
+)
+
+install_guard_v17()
+
 import os
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -3185,6 +3195,14 @@ def guest_browse_preview_v16(
 
     # Guest quota is enforced at the backend, directly
     # before the listing provider can be contacted.
+    shared_preview = read_preview_v17(
+        city, state, max_price, location,
+        _nestrova_browse_cache_ok_v11
+    )
+
+    if shared_preview is not None:
+        return shared_preview
+
     db_url = (
         os.environ.get("SUPABASE_URL")
         or os.environ.get("NEXT_PUBLIC_SUPABASE_URL")
@@ -3257,7 +3275,7 @@ def guest_browse_preview_v16(
     # One reserved attempt = at most one provider request.
     # No retry, member cache, usage mutation or analysis.
     try:
-        provider = requests.get(
+        provider = guest_get_v17(
             "https://api.rentcast.io/v1/listings/sale",
             headers=headers,
             params={
@@ -3306,7 +3324,7 @@ def guest_browse_preview_v16(
 
     full = len(listings) == 10
 
-    return {
+    payload = {
         "guest_preview": True,
         "mode": "browse",
         "search_scope": (
@@ -3339,6 +3357,13 @@ def guest_browse_preview_v16(
             "end_reason": None if full else "provider_end"
         }
     }
+
+    publish_preview_v17(
+        city, state, max_price, location,
+        payload, _nestrova_browse_cache_ok_v11
+    )
+
+    return payload
 
 
 @app.post("/find-deals/browse-page")
@@ -3451,7 +3476,17 @@ def _nestrova_find_deals_v11(request, x_nestrova_internal_key, browse):
             and cached_search.get("map_bounds") == area["bounds"]
         )):
             if location is not None:
+                if browse and area is None and not filters:
+                    publish_preview_v17(
+                        city, state, max_price, location,
+                        cached_search, _nestrova_browse_cache_ok_v11
+                    )
                 return {**cached_search, "location_value": location["value"]}
+            if browse and area is None and not filters:
+                publish_preview_v17(
+                    city, state, max_price, location,
+                    cached_search, _nestrova_browse_cache_ok_v11
+                )
             return cached_search
 
     enforce_usage_limit(
@@ -3584,6 +3619,11 @@ def _nestrova_find_deals_v11(request, x_nestrova_internal_key, browse):
             city, state, max_price, plan, payload
         )
 
+        if browse and area is None and not filters:
+            publish_preview_v17(
+                city, state, max_price, location,
+                payload, _nestrova_browse_cache_ok_v11
+            )
         return payload
 
     eligible_listings = []
@@ -4138,3 +4178,26 @@ for _nv13_name in (
         _nv13_name,
         globals()[_nv13_name],
     )
+
+
+@app.get("/health/rentcast-budget-v17")
+def rentcast_budget_health_v17():
+
+    from rentcast_budget_v17 import _rpc
+
+    ready = _rpc(
+        "reserve_nestrova_rentcast_v17",
+        {"p_is_guest": None}
+    ) is False
+
+    return {
+        "version": "v17",
+        "guard_installed": bool(
+            getattr(
+                requests.adapters.HTTPAdapter.send,
+                "_nestrova_v17",
+                False
+            )
+        ),
+        "database_ready": ready
+    }
